@@ -129,7 +129,7 @@ namespace ThermoRawFileParser.Writer
             if (msLevel == (int)MSOrderType.Ng || msLevel == (int)MSOrderType.Nl)
             {
                 // Neutral loss/gain spectra do not have precursor information
-                return new ScanNode(scanNumber, msLevel, precursorScanNumber, 0, 0, false);
+                return new ScanNode(scanNumber, msLevel, 0, 0, 0, false);
             }
 
             try

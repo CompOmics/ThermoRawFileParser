@@ -114,12 +114,13 @@ namespace ThermoRawFileParser.Writer
             // Get scan ms level
             var msLevel = (int)scanFilter.MSOrder;
 
-            // Construct the precursor reference string for the title 
-            var precursorReference = "";
-
-            //Tracking precursor scan numbers for MSn scans
-            if (msLevel != 1)
+            if (ParseInput.MsLevel.Contains(msLevel))
             {
+                var reaction = GetReaction(scanEvent, scanNumber);
+
+                // Construct the precursor reference string for the title 
+                var precursorReference = "";
+
                 _precursorScanNumber = GetScanNode(scanNumber).ParentScan;
 
                 if (_precursorScanNumber > 0)
@@ -131,11 +132,6 @@ namespace ThermoRawFileParser.Writer
                     Log.Error($"Cannot find precursor scan for scan# {scanNumber}");
                     ParseInput.NewError();
                 }
-            }
-
-            if (ParseInput.MsLevel.Contains(msLevel))
-            {
-                var reaction = GetReaction(scanEvent, scanNumber);
 
                 mgfSpectrumText.AppendLine("BEGIN IONS");
                 if (!ParseInput.MgfPrecursor)

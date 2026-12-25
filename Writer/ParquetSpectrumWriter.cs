@@ -60,6 +60,9 @@ namespace ThermoRawFileParser.Writer
 
             var data = new List<MzParquet>();
 
+            Log.Info("Building scan dependency graph");
+            BuildScanGraph(raw, firstScanNumber, lastScanNumber, ParseInput.MaxLevel, ParseInput);
+
             var lastScanProgress = 0;
 
             Log.Info(String.Format("Processing {0} MS scans", +(1 + lastScanNumber - firstScanNumber)));
@@ -174,9 +177,6 @@ namespace ThermoRawFileParser.Writer
             };
             if (msLevel == 1)
             {
-                // Keep track of scan number for precursor reference
-                _precursorScanNumbers[""] = scanNumber;
-                _precursorTree[scanNumber] = new PrecursorInfo();
                 scan_type = "MS1 spectrum";
             }
             else if (msLevel == (int)MSOrderType.Nl)
@@ -189,18 +189,12 @@ namespace ThermoRawFileParser.Writer
             }
             else
             {
-                Match result = null;
-
                 if (msLevel > 1)
                 {
-                    // Keep track of scan number and isolation m/z for precursor reference                   
-                    result = _filterStringIsolationMzPattern.Match(scanEvent.ToString());
                     scan_type = "MSn spectrum";
                 }
                 else if (msLevel == (int)MSOrderType.Par)
                 {
-                    // Keep track of scan number and isolation m/z for precursor reference                   
-                    result = _filterStringParentMzPattern.Match(scanEvent.ToString());
                     scan_type = "precursor ion spectrum";
                 }   
                 else
@@ -208,72 +202,24 @@ namespace ThermoRawFileParser.Writer
                     throw new ArgumentOutOfRangeException($"Unknown msLevel: {msLevel}");
                 }
 
-                if (result != null && result.Success)
+                var scanNode = GetScanNode(scanNumber);
+                precursor_scan = scanNode.ParentScan;
+
+                // Failures while resolving precursors were already reported by the graph builder
+                if (!scanNode.IsFallback)
                 {
-                    if (_precursorScanNumbers.ContainsKey(result.Groups[1].Value))
+                    try
                     {
-                        _precursorScanNumbers.Remove(result.Groups[1].Value);
+                        // Get Precursor m/z and isolation window borders
+                        precursor_data = GetPrecursorData(scanNode.FirstReactionIndex, scanEvent, trailer_mz, trailer_isolationWidth);
                     }
-
-                    _precursorScanNumbers.Add(result.Groups[1].Value, scanNumber);
-                }
-
-                //update precursor scan if it is provided in trailer data
-                var trailerMasterScan = trailerData.AsPositiveInt("Master Scan Number:");
-                if (trailerMasterScan.HasValue)
-                {
-                    precursor_scan = trailerMasterScan.Value;
-                }
-                else //try getting it from the scan filter
-                {
-                    precursor_scan = GetParentFromScanString(result == null ? "" : result.Groups[1].Value);
-                }
-
-                //finding precursor scan failed
-                if (precursor_scan == -2 || !_precursorTree.ContainsKey(precursor_scan))
-                {
-                    Log.Warn($"Cannot find precursor scan for scan# {scanNumber}");
-                    _precursorTree[precursor_scan] = new PrecursorInfo(0, msLevel, FindLastReaction(scanEvent, msLevel), null);
-                    ParseInput.NewWarn();
-                }
-
-                try
-                {
-                    try //since there is no direct way to get the number of reactions available, it is necessary to try and fail
+                    catch (Exception e)
                     {
-                        scanEvent.GetReaction(_precursorTree[precursor_scan].ReactionCount);
+                        var extra = (e.InnerException is null) ? "" : $"\n{e.InnerException.StackTrace}";
+
+                        Log.Warn($"Failed creating precursor list for scan# {scanNumber} - precursor information for this and dependent scans will be empty\nException details:{e.Message}\n{e.StackTrace}\n{extra}");
+                        ParseInput.NewWarn();
                     }
-                    catch (ArgumentOutOfRangeException ex)
-                    {
-                        Log.Debug($"Using Tribrid decision tree fix for scan# {scanNumber}");
-                        //Is it a decision tree scheduled scan on tribrid?
-                        if (msLevel == _precursorTree[precursor_scan].MSLevel)
-                        {
-                            precursor_scan = GetParentFromScanString(result.Groups[1].Value);
-                        }
-                        else
-                        {
-                            throw new RawFileParserException(
-                                $"Tribrid decision tree fix failed - cannot get reaction# {_precursorTree[precursor_scan].ReactionCount} from {scanEvent.ToString()}",
-                                ex);
-                        }
-                    }
-
-                    // Get Precursor m/z and isolation window borders, exccept for 
-                    precursor_data = GetPrecursorData(precursor_scan, scanEvent, trailer_mz, trailer_isolationWidth, out var reactionCount);
-                    
-                    //save precursor information for later reference
-                    _precursorTree[scanNumber] = new PrecursorInfo(precursor_scan, msLevel, reactionCount, null);
-                }
-                catch (Exception e)
-                {
-                    var extra = (e.InnerException is null) ? "" : $"\n{e.InnerException.StackTrace}";
-
-                    Log.Warn($"Failed creating precursor list for scan# {scanNumber} - precursor information for this and dependent scans will be empty\nException details:{e.Message}\n{e.StackTrace}\n{extra}");
-                    ParseInput.NewWarn();
-
-                    _precursorTree[scanNumber] = new PrecursorInfo(precursor_scan, 1, 0, null);
-
                 }
             }
 
@@ -335,17 +281,13 @@ namespace ThermoRawFileParser.Writer
             return scanData;
         }
 
-        private PrecursorData GetPrecursorData(int precursorScanNumber, IScanEventBase scanEvent,
-            double? monoisotopicMz, double? isolationWidth, out int reactionCount)
+        private PrecursorData GetPrecursorData(int reactionIndex, IScanEventBase scanEvent,
+            double? monoisotopicMz, double? isolationWidth)
         {
             double? isolation_lower = null;
             double? isolation_upper = null;
 
-            // Get precursors from earlier levels
-            var prevPrecursors = _precursorTree[precursorScanNumber];
-            reactionCount = prevPrecursors.ReactionCount;
-
-            var reaction = scanEvent.GetReaction(reactionCount);
+            var reaction = scanEvent.GetReaction(reactionIndex);
 
             //if isolation width was not found in the trailer, try to get one from the reaction
             if (isolationWidth == null) isolationWidth = reaction.IsolationWidth;
@@ -361,27 +303,7 @@ namespace ThermoRawFileParser.Writer
                 isolation_upper = reaction.PrecursorMass + offset;
             }
 
-            // Activation only to keep track of the reactions
-            //increase reaction count
-            reactionCount++;
-
-            //Sometimes the property of supplemental activation is not set (Tune v4 on Tribrid),
-            //or is On if *at least* one of the levels had SA (i.e. not necissirily the last one), thus we need to try (and posibly fail)
-            try
-            {
-                reaction = scanEvent.GetReaction(reactionCount);
-
-                if (reaction != null)
-                {
-                    //increase reaction count after successful parsing
-                    reactionCount++;
-                }
-            }
-            catch (IndexOutOfRangeException)
-            {
-                // If we failed do nothing
-            }
-            
+            // Reaction accounting (supplemental activation) is resolved by the scan dependency graph
             return new PrecursorData
             {
                 mz = (float?)selectedIonMz,

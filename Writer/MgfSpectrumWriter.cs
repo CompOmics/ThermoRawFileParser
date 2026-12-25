@@ -31,6 +31,10 @@ namespace ThermoRawFileParser.Writer
             }
 
             ConfigureWriter(".mgf");
+
+            Log.Info("Building scan dependency graph");
+            BuildScanGraph(rawFile, firstScanNumber, lastScanNumber, ParseInput.MaxLevel, ParseInput);
+
             using (Writer)
             {
 
@@ -110,39 +114,14 @@ namespace ThermoRawFileParser.Writer
             // Get scan ms level
             var msLevel = (int)scanFilter.MSOrder;
 
-            // Construct the precursor reference string for the title 
-            var precursorReference = "";
-
-            //Tracking precursor scan numbers for MSn scans
-            if (msLevel == 1)
+            if (ParseInput.MsLevel.Contains(msLevel))
             {
-                // Keep track of the MS1 scan number for precursor reference
-                _precursorScanNumbers[""] = scanNumber;
-            }
-            else
-            {
-                // Keep track of scan number and isolation m/z for precursor reference                   
-                var result = _filterStringIsolationMzPattern.Match(scanEvent.ToString());
-                if (result.Success)
-                {
-                    if (_precursorScanNumbers.ContainsKey(result.Groups[1].Value))
-                    {
-                        _precursorScanNumbers.Remove(result.Groups[1].Value);
-                    }
+                var reaction = GetReaction(scanEvent, scanNumber);
 
-                    _precursorScanNumbers.Add(result.Groups[1].Value, scanNumber);
-                }
+                // Construct the precursor reference string for the title 
+                var precursorReference = "";
 
-                //update precursor scan if it is provided in trailer data
-                var trailerMasterScan = trailerData.AsPositiveInt("Master Scan Number:");
-                if (trailerMasterScan.HasValue)
-                {
-                    _precursorScanNumber = trailerMasterScan.Value;
-                }
-                else //try getting it from the scan filter
-                {
-                    _precursorScanNumber = GetParentFromScanString(result.Groups[1].Value);
-                }
+                _precursorScanNumber = GetScanNode(scanNumber).ParentScan;
 
                 if (_precursorScanNumber > 0)
                 {
@@ -151,14 +130,8 @@ namespace ThermoRawFileParser.Writer
                 else if (ParseInput.MgfPrecursor)
                 {
                     Log.Error($"Cannot find precursor scan for scan# {scanNumber}");
-                    _precursorTree[-2] = new PrecursorInfo(0, msLevel, FindLastReaction(scanEvent, msLevel), null);
                     ParseInput.NewError();
                 }
-            }
-
-            if (ParseInput.MsLevel.Contains(msLevel))
-            {
-                var reaction = GetReaction(scanEvent, scanNumber);
 
                 mgfSpectrumText.AppendLine("BEGIN IONS");
                 if (!ParseInput.MgfPrecursor)

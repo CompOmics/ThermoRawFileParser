@@ -45,16 +45,10 @@ namespace ThermoRawFileParser.Writer
         /// </summary>
         private static LimitedSizeDictionary<int, MZArray> precursorCache;
 
-        // Precursor scan number (value) and isolation m/z (key) for reference in the precursor element of an MSn spectrum
-        private protected readonly Dictionary<string, int> _precursorScanNumbers = new Dictionary<string, int>();
-
-        //Precursor information for scans
-        private protected Dictionary<int, PrecursorInfo> _precursorTree = new Dictionary<int, PrecursorInfo>();
-
-        // Filter string regex to extract an isoaltion entry
-        private protected readonly Regex _filterStringIsolationMzPattern = new Regex(@"ms\d+ (.+?) \[");
-        // Filter string regex to extract an parent entry
-        private protected readonly Regex _filterStringParentMzPattern = new Regex(@"pr (.+?) \[");
+        /// <summary>
+        /// Scan dependency graph (precursor relations), built at the start of Write
+        /// </summary>
+        private protected ScanDependencyGraph _scanGraph;
 
         /// <summary>
         /// Constructor.
@@ -64,8 +58,26 @@ namespace ThermoRawFileParser.Writer
         {
             ParseInput = parseInput;
             precursorCache = new LimitedSizeDictionary<int, MZArray>(10);
-            _precursorScanNumbers[""] = -1;
-            _precursorTree[-1] = new PrecursorInfo();
+        }
+
+        /// <summary>
+        /// Resolve precursor relations for all scans up to maxLevel. Must be called before any scan is converted.
+        /// </summary>
+        private protected void BuildScanGraph(IRawDataPlus rawFile, int firstScanNumber, int lastScanNumber,
+            int maxLevel, ParseInput warningCounter)
+        {
+            _scanGraph = ScanDependencyGraphBuilder.Build(rawFile, firstScanNumber, lastScanNumber, maxLevel,
+                warningCounter);
+        }
+
+        /// <summary>
+        /// Graph node for the scan, throws if the scan could not be resolved by the graph builder
+        /// </summary>
+        private protected ScanNode GetScanNode(int scanNumber)
+        {
+            if (_scanGraph != null && _scanGraph.TryGetNode(scanNumber, out var node)) return node;
+
+            throw new RawFileParserException($"Scan #{scanNumber} is missing from the scan dependency graph");
         }
 
         /// <inheritdoc />
@@ -287,68 +299,6 @@ namespace ThermoRawFileParser.Writer
             }
 
             return precursorIntensity;
-        }
-
-        private protected int GetParentFromScanString(string scanString)
-        {
-            var parts = Regex.Split(scanString, " ");
-
-            //find the position of the first (from the end) precursor with a different mass 
-            //to account for possible supplementary activations written in the filter
-            var lastIonMass = parts.Last().Split('@').First();
-            int last = parts.Length;
-            while (last > 0 &&
-                   parts[last - 1].Split('@').First() == lastIonMass)
-            {
-                last--;
-            }
-
-            string parentFilter = String.Join(" ", parts.Take(last));
-            if (_precursorScanNumbers.ContainsKey(parentFilter))
-            {
-                return _precursorScanNumbers[parentFilter];
-            }
-
-            return -2; //unsuccessful parsing
-        }
-
-        private protected int FindLastReaction(IScanEvent scanEvent, int msLevel)
-        {
-            int lastReactionIndex = msLevel - 2;
-
-            //iteratively trying find the last available index for reaction
-            while (true)
-            {
-                try
-                {
-                    scanEvent.GetReaction(lastReactionIndex + 1);
-                }
-                catch (IndexOutOfRangeException)
-                {
-                    //stop trying
-                    break;
-                }
-
-                lastReactionIndex++;
-            }
-
-            //supplemental activation flag is on -> one of the levels (not necissirily the last one) used supplemental activation
-            //check last two activations
-            if (scanEvent.SupplementalActivation == TriState.On)
-            {
-                var lastActivation = scanEvent.GetReaction(lastReactionIndex).ActivationType;
-                var beforeLastActivation = scanEvent.GetReaction(lastReactionIndex - 1).ActivationType;
-
-                if ((beforeLastActivation == ActivationType.ElectronTransferDissociation || beforeLastActivation == ActivationType.ElectronCaptureDissociation) &&
-                    (lastActivation == ActivationType.CollisionInducedDissociation || lastActivation == ActivationType.HigherEnergyCollisionalDissociation))
-                    return lastReactionIndex - 1; //ETD or ECD followed by HCD or CID -> supplemental activation in the last level (move the last reaction one step back)
-                else
-                    return lastReactionIndex;
-            }
-            else //just use the last one
-            {
-                return lastReactionIndex;
-            }
         }
 
         private protected MZData ReadMZData(IRawData rawFile, IScanEvent scanEvent, int scanNumber, bool centroid, bool charge, bool noiseData)

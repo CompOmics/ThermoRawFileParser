@@ -35,6 +35,9 @@ namespace ThermoRawFileParser.Writer
         private IRawDataPlus _rawFile;
 
         // Dictionary to keep track of the different mass analyzers (key: Thermo MassAnalyzerType; value: the reference string)       
+        // Precursor lists built for already written scans; a child scan appends the lists of its parent
+        private readonly Dictionary<int, PrecursorType[]> _precursorLists = new Dictionary<int, PrecursorType[]>();
+
         private readonly Dictionary<MassAnalyzerType, string> _massAnalyzers =
             new Dictionary<MassAnalyzerType, string>();
 
@@ -393,6 +396,10 @@ namespace ThermoRawFileParser.Writer
                 if (_rawFile.HasMsData)
                 {
                     serializer = _factory.CreateSerializer(typeof(SpectrumType));
+                    
+                    Log.Info("Building scan dependency graph");
+                    BuildScanGraph(_rawFile, firstScanNumber, lastScanNumber, ParseInput.MaxLevel, ParseInput);
+                    _precursorLists.Clear();
 
                     // MS Spectra
                     index = 0;
@@ -1237,9 +1244,6 @@ namespace ThermoRawFileParser.Writer
         /// <returns>The SpectrumType object</returns>
         private SpectrumType ConstructMSSpectrum(int scanNumber)
         {
-            // Last precursor scan number for use in MSn spectrum
-            int _precursorScanNumber = 0;
-
             //General scan information
             var scanStats = _rawFile.GetScanStatsForScanNumber(scanNumber);
 
@@ -1331,16 +1335,9 @@ namespace ThermoRawFileParser.Writer
                     value = msLevel.ToString(),
                     cvRef = "MS"
                 });
-
-                // Keep track of scan number for precursor reference
-                _precursorScanNumbers[""] = scanNumber;
-                _precursorTree[scanNumber] = new PrecursorInfo();
-
             }
             else
             {
-                Match result = null;
-
                 if (msLevel > 1)
                 {
                     spectrumCvParams.Add(new CVParamType
@@ -1358,9 +1355,6 @@ namespace ThermoRawFileParser.Writer
                         value = msLevel.ToString(),
                         cvRef = "MS"
                     });
-
-                    // Keep track of scan number and isolation m/z for precursor reference                   
-                    result = _filterStringIsolationMzPattern.Match(scanEvent.ToString());
                 }
                 else if (msLevel == (int)MSOrderType.Par)
                 {
@@ -1371,9 +1365,6 @@ namespace ThermoRawFileParser.Writer
                         name = "precursor ion spectrum",
                         value = ""
                     });
-
-                    // Keep track of scan number and isolation m/z for precursor reference                   
-                    result = _filterStringParentMzPattern.Match(scanEvent.ToString());
                 }
                 else if (msLevel == (int)MSOrderType.Nl)
                 {
@@ -1399,36 +1390,6 @@ namespace ThermoRawFileParser.Writer
                 {
                     throw new ArgumentOutOfRangeException($"Unknown msLevel: {msLevel}");
                 }
-
-                if (result != null && result.Success)
-                {
-                    if (_precursorScanNumbers.ContainsKey(result.Groups[1].Value))
-                    {
-                        _precursorScanNumbers.Remove(result.Groups[1].Value);
-                    }
-
-                    _precursorScanNumbers.Add(result.Groups[1].Value, scanNumber);
-                }
-
-                //update precursor scan if it is provided in trailer data
-                var trailerMasterScan = trailerData.AsPositiveInt("Master Scan Number:");
-                if (trailerMasterScan.HasValue)
-                {
-                    _precursorScanNumber = trailerMasterScan.Value;
-                }
-                else //try getting it from the scan filter
-                {
-                    _precursorScanNumber = GetParentFromScanString(result == null ? "" : result.Groups[1].Value);
-                }
-
-                //finding precursor scan failed
-                if (_precursorScanNumber == -2 || !_precursorTree.ContainsKey(_precursorScanNumber))
-                {
-                    Log.Warn($"Cannot find precursor scan for scan# {scanNumber}");
-                    _precursorTree[_precursorScanNumber] = new PrecursorInfo(0, msLevel, FindLastReaction(scanEvent, msLevel), new PrecursorType[0]);
-                    ParseInput.NewWarn();
-                }
-
 
                 if (msLevel == (int)MSOrderType.Ng)
                 {
@@ -1459,46 +1420,32 @@ namespace ThermoRawFileParser.Writer
                 }
                 else
                 { 
-                    try
+                    var scanNode = GetScanNode(scanNumber);
+                    PrecursorType[] builtPrecursors = Array.Empty<PrecursorType>();
+
+                    // Failures while resolving precursors were already reported by the graph builder
+                    if (!scanNode.IsFallback)
                     {
-                        try //since there is no direct way to get the number of reactions available, it is necessary to try and fail
+                        try
                         {
-                            scanEvent.GetReaction(_precursorTree[_precursorScanNumber].ReactionCount);
+                            // Construct and set the precursor list element of the spectrum
+                            spectrum.precursorList =
+                                ConstructPrecursorList(scanNode, scanEvent, charge, monoisotopicMz, isolationWidth,
+                                    SPSMasses);
+
+                            //save precursor information for later reference
+                            builtPrecursors = spectrum.precursorList.precursor;
                         }
-                        catch (ArgumentOutOfRangeException ex)
+                        catch (Exception e)
                         {
-                            Log.Debug($"Using Tribrid decision tree fix for scan# {scanNumber}");
-                            //Is it a decision tree scheduled scan on tribrid?
-                            if (msLevel == _precursorTree[_precursorScanNumber].MSLevel)
-                            {
-                                _precursorScanNumber = GetParentFromScanString(result.Groups[1].Value);
-                            }
-                            else
-                            {
-                                throw new RawFileParserException(
-                                    $"Tribrid decision tree fix failed - cannot get reaction# {_precursorTree[_precursorScanNumber].ReactionCount} from {scanEvent.ToString()}",
-                                    ex);
-                            }
+                            var extra = (e.InnerException is null) ? "" : $"\n{e.InnerException.StackTrace}";
+
+                            Log.Warn($"Failed creating precursor list for scan# {scanNumber} - precursor information for this and dependent scans will be empty\nException details:{e.Message}\n{e.StackTrace}\n{extra}");
+                            ParseInput.NewWarn();
                         }
-
-                        // Construct and set the precursor list element of the spectrum
-                        spectrum.precursorList =
-                            ConstructPrecursorList(_precursorScanNumber, scanEvent, charge, monoisotopicMz, isolationWidth,
-                                SPSMasses, out var reactionCount);
-
-                        //save precursor information for later reference
-                        _precursorTree[scanNumber] = new PrecursorInfo(_precursorScanNumber, msLevel, reactionCount, spectrum.precursorList.precursor);
                     }
-                    catch (Exception e)
-                    {
-                        var extra = (e.InnerException is null) ? "" : $"\n{e.InnerException.StackTrace}";
 
-                        Log.Warn($"Failed creating precursor list for scan# {scanNumber} - precursor information for this and dependent scans will be empty\nException details:{e.Message}\n{e.StackTrace}\n{extra}");
-                        ParseInput.NewWarn();
-
-                        _precursorTree[scanNumber] = new PrecursorInfo(_precursorScanNumber, 1, 0, new PrecursorType[0]);
-
-                    }
+                    _precursorLists[scanNumber] = builtPrecursors;
                 }
             }
 
@@ -2344,27 +2291,31 @@ namespace ThermoRawFileParser.Writer
         /// <summary>
         /// Populate the precursor list element
         /// </summary>
-        /// <param name="precursorScanNumber">scan number for the last precursor</param>
+        /// <param name="scanNode">graph node of the scan (parent scan and the first reaction index)</param>
         /// <param name="scanEvent">the scan event</param>
         /// <param name="charge">the charge from trailer</param>
         /// <param name="monoisotopicMz">the monoisotopic m/z value from trailer</param>
         /// <param name="isolationWidth">the isolation width value from trailer</param>
         /// <param name="SPSMasses">List of masses selected for SPS</param>
-        /// <param name="reactionCount">Number of activation reactions (see PrecursorInfo for details)</param>
         /// <returns>the precursor list</returns>
-        private PrecursorListType ConstructPrecursorList(int precursorScanNumber, IScanEventBase scanEvent, int? charge,
-            double? monoisotopicMz, double? isolationWidth, List<double> SPSMasses, out int reactionCount)
+        private PrecursorListType ConstructPrecursorList(ScanNode scanNode, IScanEventBase scanEvent, int? charge,
+            double? monoisotopicMz, double? isolationWidth, List<double> SPSMasses)
         {
             List<PrecursorType> precursors = new List<PrecursorType>();
 
+            var precursorScanNumber = scanNode.ParentScan;
+
             // Get precursors from earlier levels
-            var prevPrecursors = _precursorTree[precursorScanNumber];
+            if (!_precursorLists.TryGetValue(precursorScanNumber, out var prevPrecursors))
+            {
+                prevPrecursors = Array.Empty<PrecursorType>();
+            }
 
             string spectrumRef = null;
             int msLevel = (int)scanEvent.MSOrder;
             IReaction reaction = null;
             var precursorMz = 0.0;
-            reactionCount = prevPrecursors.ReactionCount;
+            var reactionCount = scanNode.FirstReactionIndex;
 
             reaction = scanEvent.GetReaction(reactionCount);
 
@@ -2666,7 +2617,7 @@ namespace ThermoRawFileParser.Writer
             }
 
             //Add precursors from previous levels to the end of the list
-            precursors.AddRange(prevPrecursors.Precursors);
+            precursors.AddRange(prevPrecursors);
 
             return new PrecursorListType
             {
